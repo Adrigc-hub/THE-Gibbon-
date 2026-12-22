@@ -1,492 +1,493 @@
+const fs = require('fs');
+const path = require('path');
 const {
   Client,
   GatewayIntentBits,
-  SlashCommandBuilder,
   REST,
   Routes,
   EmbedBuilder,
+  SlashCommandBuilder,
+  PermissionFlagsBits,
   ActionRowBuilder,
   ButtonBuilder,
-  ButtonStyle,
-  PermissionFlagsBits,
-} = require("discord.js");
+  ButtonStyle
+} = require('discord.js');
 
 const TOKEN = process.env.DISCORD_TOKEN;
 const CLIENT_ID = process.env.CLIENT_ID;
-const GUILD_ID = process.env.GUILD_ID; // opcional para registro instantáneo
+if (!TOKEN || !CLIENT_ID) {
+  console.error('Faltan DISCORD_TOKEN o CLIENT_ID');
+  process.exit(1);
+}
 
-const EMBED_COLOR = 0x38bdf8;
-const PUBLIC_COMMANDS = new Set(["ping", "coinflip", "8ball", "userinfo", "afk", "message"]);
+const DB_DIR = process.env.DATA_DIR || __dirname;
+fs.mkdirSync(DB_DIR, { recursive: true });
+const DB_PATH = path.join(DB_DIR, 'gibbon-db.json');
 
-// Almacenamiento en memoria (se reinicia si reinicias el bot)
-const warningsStore = new Map(); // `${guildId}:${userId}` -> array
-const balances = new Map(); // `${guildId}:${userId}` -> number
-const afkUsers = new Map(); // `${guildId}:${userId}` -> { reason, originalNick, pending: [{ authorId, url }] }
-const memberTimers = new Map(); // guildId -> { target, channelId, message, statusMessageId, sent }
-
-// Solo los 4 auto-replies que pediste (sin "thank you" y sin disparar por solo decir "beta")
-const autoReplies = {
-  staff_how: {
-    label: "How to get mod / staff",
-    title: "🛡️ Want to join the staff team?",
-    body: "We use **Appy** for applications. Check the applications channel to see if apps are open right now.",
-    regex: /\b(how to (get|join|become|apply for) (the )?(mod|moderator|staff|helper)|want to join (the )?staff)\b/i,
-  },
-  staff_apply_where: {
-    label: "Where do I apply for mod/staff",
-    title: "📄 Where to Apply for Staff",
-    body: "All official staff and mod applications are handled through **Appy** in the applications channel.",
-    regex: /\bwhere (do|can) (i|u|you) apply( for (mod|moderator|staff))?\b/i,
-  },
-  apps_when: {
-    label: "When do apps come",
-    title: "🕒 When do applications open?",
-    body: "Applications open when the team needs new staff. Keep an eye on announcements for the next **Appy** form.",
-    regex: /\bwhen (do|will|are) (the )?(apps|applications) (come|open|drop|out)\b/i,
-  },
-  beta_how: {
-    label: "How to get beta",
-    title: "🎮 How to Get Beta Access",
-    body: "Watch announcements for beta sign-ups and testing waves. Saying just 'beta' won't trigger this reply.",
-    regex: /\b(how (to|do i|can i) (get|join|play) (the )?beta|when (does|is) (the )?beta (come|out|release))\b/i,
-  },
+const DEFAULT_AUTO_REPLIES = {
+  beta_how: '🎮 want to join beta team? 🎮\nCheck if apps are open and if they are apply with "/apply" now',
+  staff_how: '🛡️ want to join the staff team?\nCheck if apps are open and if they are apply with "/apply" now',
+  release: "the game doesn't have a specific date for the release, check announcements for more information",
+  beg_role: 'pls dont beg for beta or staff, apply with "/apply" if apps are open but don\'t beg or ask for roles like beta or staff',
+  apply_mod_where: '🛡️ Check the applications channel or use **Appy** when mod apps are open.',
+  apply_staff_where: '🛡️ Staff applications are managed through **Appy** when open—check announcements for links.',
+  apps_when: '📋 There is no fixed date for applications; check announcements for when **Appy** opens them.'
 };
 
-function isAdmin(interaction) {
-  return interaction.memberPermissions?.has(PermissionFlagsBits.Administrator) ?? false;
-}
+const DEFAULT_DB = {
+  warnsChannelId: null,
+  autoReplies: DEFAULT_AUTO_REPLIES,
+  users: {},
+  afk: {},
+  memberTimers: {}
+};
 
-function getBalance(guildId, userId) {
-  const key = `${guildId}:${userId}`;
-  if (!balances.has(key)) balances.set(key, 100);
-  return balances.get(key);
-}
-
-function addWarning(guildId, userId, reason, moderatorId) {
-  const key = `${guildId}:${userId}`;
-  const current = warningsStore.get(key) || [];
-  const record = {
-    id: current.length + 1,
-    reason,
-    moderatorId,
-    createdAt: new Date().toISOString(),
+function loadDB() {
+  if (!fs.existsSync(DB_PATH)) {
+    fs.writeFileSync(DB_PATH, JSON.stringify(DEFAULT_DB, null, 2));
+    return structuredClone(DEFAULT_DB);
+  }
+  const raw = JSON.parse(fs.readFileSync(DB_PATH, 'utf8'));
+  return {
+    ...structuredClone(DEFAULT_DB),
+    ...raw,
+    autoReplies: { ...DEFAULT_AUTO_REPLIES, ...(raw.autoReplies || {}) },
+    users: raw.users || {},
+    afk: raw.afk || {},
+    memberTimers: raw.memberTimers || {}
   };
-  const updated = [...current, record];
-  warningsStore.set(key, updated);
-  return updated.length;
 }
+
+const db = loadDB();
+const saveDB = () => fs.writeFileSync(DB_PATH, JSON.stringify(db, null, 2));
+
+function isAdmin(interaction) {
+  return Boolean(interaction.memberPermissions?.has(PermissionFlagsBits.Administrator));
+}
+
+function getUser(id) {
+  if (!db.users[id]) {
+    db.users[id] = { balance: 500, bankrupt: false, loan: null, warns: 0 };
+  }
+  return db.users[id];
+}
+
+const BAD_WORDS = [
+  'fuck', 'fucker', 'fuck you', 'motherfucker', 'shit',
+  'bitch', 'asshole', 'dick', 'bastard', 'frick', 'freaking'
+];
+const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+function detectDirectedProfanity(message) {
+  const raw = message.content.toLowerCase();
+  const matched = BAD_WORDS.filter((w) => new RegExp(`\\b${esc(w)}\\b`, 'i').test(raw));
+  if (!matched.length) return null;
+
+  const directed =
+    message.mentions.users.size > 0 ||
+    Boolean(message.reference?.messageId) ||
+    /\b(u|you|ur|your)\b/.test(raw) ||
+    matched.includes('fuck you') ||
+    matched.includes('fucker');
+
+  return directed ? matched : null;
+}
+
+function matchAutoReply(content) {
+  const t = content.toLowerCase().replace(/[^\w\s?]/g, ' ').replace(/\s+/g, ' ').trim();
+
+  if (/\b(where do i|where do u|where to)\b.*\b(apply|app)\b.*\b(mod|moderator)\b/.test(t)) {
+    return db.autoReplies.apply_mod_where;
+  }
+  if (/\b(where do i|where do u|where to)\b.*\b(apply|app)\b.*\b(staff|helper|admin)\b/.test(t)) {
+    return db.autoReplies.apply_staff_where;
+  }
+  if (/\b(when|what time)\b.*\b(apps|applications|appy)\b.*\b(come|open|out|start)?\b/.test(t)) {
+    return db.autoReplies.apps_when;
+  }
+  if (
+    /\b(can i|could i|pls|please|give me)\b.*\b(beta|mod|staff|tester|helper)\b/.test(t) ||
+    /\b(beta|mod|staff)\s*\?$/.test(t)
+  ) {
+    return db.autoReplies.beg_role;
+  }
+  if (/\bhow\b.*\b(get|join|become)\b.*\b(beta|tester)\b/.test(t) || /\b(go|get)\s+beta\b/.test(t)) {
+    return db.autoReplies.beta_how;
+  }
+  if (/\bhow\b.*\b(get|join|become)\b.*\b(mod|staff|helper|admin)\b/.test(t)) {
+    return db.autoReplies.staff_how;
+  }
+  if (
+    /\b(when|release|date|launch|come out|drop)\b/.test(t) &&
+    (t.includes('release') || t.includes('when does') || t.includes('game'))
+  ) {
+    return db.autoReplies.release;
+  }
+  return null;
+}
+
+const autoReplyChoices = [
+  { name: 'beta_how', value: 'beta_how' },
+  { name: 'staff_how', value: 'staff_how' },
+  { name: 'release', value: 'release' },
+  { name: 'beg_role', value: 'beg_role' },
+  { name: 'apply_mod_where', value: 'apply_mod_where' },
+  { name: 'apply_staff_where', value: 'apply_staff_where' },
+  { name: 'apps_when', value: 'apps_when' }
+];
 
 const commands = [
-  // --- Públicos (todos los pueden usar) ---
-  new SlashCommandBuilder().setName("ping").setDescription("Check bot latency"),
+  new SlashCommandBuilder().setName('apply').setDescription('Info de postulaciones'),
   new SlashCommandBuilder()
-    .setName("coinflip")
-    .setDescription("Gambling: flip a coin for coins")
-    .addIntegerOption((o) =>
-      o.setName("bet").setDescription("Amount to bet").setRequired(false).setMinValue(1)
+    .setName('auto-reply-edit')
+    .setDescription('Edita cualquiera de los auto-replies de Gibbon')
+    .addStringOption((o) =>
+      o.setName('clave').setDescription('Clave').setRequired(true).addChoices(...autoReplyChoices)
     )
-    .addStringOption((o) =>
-      o
-        .setName("side")
-        .setDescription("Heads or Tails")
-        .setRequired(false)
-        .addChoices(
-          { name: "Heads", value: "heads" },
-          { name: "Tails", value: "tails" }
-        )
-    ),
+    .addStringOption((o) => o.setName('texto').setDescription('Nuevo texto').setRequired(true)),
   new SlashCommandBuilder()
-    .setName("8ball")
-    .setDescription("Ask the Magic 8-Ball")
-    .addStringOption((o) =>
-      o.setName("question").setDescription("Your question").setRequired(true)
-    ),
+    .setName('warns-channel')
+    .setDescription('Canal de reportes de Gibbon')
+    .addChannelOption((o) => o.setName('canal').setDescription('Canal').setRequired(true)),
   new SlashCommandBuilder()
-    .setName("userinfo")
-    .setDescription("Show info and balance of a user")
-    .addUserOption((o) => o.setName("user").setDescription("Target user")),
-  new SlashCommandBuilder()
-    .setName("message")
-    .setDescription("Send a message through the bot")
-    .addStringOption((o) =>
-      o.setName("text").setDescription("Message text").setRequired(true).setMaxLength(1500)
-    ),
-  new SlashCommandBuilder()
-    .setName("afk")
-    .setDescription("Set your AFK status")
-    .addStringOption((o) =>
-      o.setName("reason").setDescription("Why are you AFK?").setMaxLength(200)
-    ),
-
-  // --- Solo Administrador ---
-  new SlashCommandBuilder()
-    .setName("warn")
-    .setDescription("Warn a member (Zaphire style)")
-    .addUserOption((o) =>
-      o.setName("member").setDescription("Member to warn").setRequired(true)
-    )
-    .addStringOption((o) =>
-      o.setName("reason").setDescription("Reason").setRequired(true).setMaxLength(500)
-    ),
-  new SlashCommandBuilder()
-    .setName("autoreply")
-    .setDescription("Edit any of the 4 auto-replies")
-    .addStringOption((o) =>
-      o
-        .setName("key")
-        .setDescription("Which auto-reply to edit")
-        .setRequired(true)
-        .addChoices(
-          { name: "staff_how (How to get mod)", value: "staff_how" },
-          { name: "staff_apply_where (Where to apply)", value: "staff_apply_where" },
-          { name: "apps_when (When do apps come)", value: "apps_when" },
-          { name: "beta_how (How to get beta)", value: "beta_how" }
-        )
-    )
-    .addStringOption((o) =>
-      o.setName("title").setDescription("New embed title").setRequired(true).setMaxLength(120)
-    )
-    .addStringOption((o) =>
-      o.setName("body").setDescription("New embed body").setRequired(true).setMaxLength(1000)
-    ),
-  new SlashCommandBuilder()
-    .setName("member")
-    .setDescription("Member timer announcement")
-    .addSubcommand((s) =>
-      s
-        .setName("timer")
-        .setDescription("Send a message ONLY when the server reaches a member count")
-        .addIntegerOption((o) =>
-          o.setName("members").setDescription("Target member count").setRequired(true).setMinValue(1)
-        )
-        .addChannelOption((o) =>
-          o.setName("channel").setDescription("Announcement channel").setRequired(true)
-        )
-        .addStringOption((o) =>
-          o.setName("message").setDescription("Message to send when reached").setRequired(true).setMaxLength(1500)
-        )
-    )
-    .addSubcommand((s) =>
-      s.setName("clear").setDescription("Cancel the active member timer")
-    ),
+    .setName('member-timer-announcement')
+    .setDescription('Programa un anuncio al llegar a X miembros')
+    .addIntegerOption((o) => o.setName('miembros').setDescription('Cantidad objetivo').setRequired(true).setMinValue(1))
+    .addStringOption((o) => o.setName('mensaje').setDescription('Mensaje secreto hasta llegar').setRequired(true))
+    .addChannelOption((o) => o.setName('canal').setDescription('Canal')),
+  new SlashCommandBuilder().setName('kick').setDescription('Expulsar')
+    .addUserOption((o) => o.setName('usuario').setDescription('Usuario').setRequired(true))
+    .addStringOption((o) => o.setName('razon').setDescription('Razón')),
+  new SlashCommandBuilder().setName('ban').setDescription('Banear')
+    .addUserOption((o) => o.setName('usuario').setDescription('Usuario').setRequired(true))
+    .addStringOption((o) => o.setName('razon').setDescription('Razón')),
+  new SlashCommandBuilder().setName('timeout').setDescription('Aislar (min)')
+    .addUserOption((o) => o.setName('usuario').setDescription('Usuario').setRequired(true))
+    .addIntegerOption((o) => o.setName('minutos').setDescription('Minutos').setRequired(true).setMinValue(1))
+    .addStringOption((o) => o.setName('razon').setDescription('Razón')),
+  new SlashCommandBuilder().setName('clear').setDescription('Borrar mensajes')
+    .addIntegerOption((o) => o.setName('cantidad').setDescription('1-100').setRequired(true).setMinValue(1).setMaxValue(100)),
+  new SlashCommandBuilder().setName('slots').setDescription('Tragamonedas')
+    .addIntegerOption((o) => o.setName('apuesta').setDescription('Apuesta').setRequired(true).setMinValue(10)),
+  new SlashCommandBuilder().setName('transfer').setDescription('Transferir monedas')
+    .addUserOption((o) => o.setName('usuario').setDescription('Usuario').setRequired(true))
+    .addIntegerOption((o) => o.setName('cantidad').setDescription('Cantidad').setRequired(true).setMinValue(1)),
+  new SlashCommandBuilder().setName('loan').setDescription('Préstamo (1 hora o banca rota)')
+    .addIntegerOption((o) => o.setName('cantidad').setDescription('Monto').setRequired(true).setMinValue(50).setMaxValue(5000)),
+  new SlashCommandBuilder().setName('repay').setDescription('Pagar préstamo'),
+  new SlashCommandBuilder().setName('balance').setDescription('Ver saldo')
+    .addUserOption((o) => o.setName('usuario').setDescription('Usuario')),
+  new SlashCommandBuilder().setName('message').setDescription('Enviar mensaje como Gibbon')
+    .addStringOption((o) => o.setName('texto').setDescription('Texto').setRequired(true)),
+  new SlashCommandBuilder().setName('afk').setDescription('Ponerse en AFK')
+    .addStringOption((o) => o.setName('razon').setDescription('Razón').setRequired(true)),
+  new SlashCommandBuilder().setName('ping').setDescription('Latencia'),
+  new SlashCommandBuilder().setName('coinflip').setDescription('Cara o cruz'),
+  new SlashCommandBuilder().setName('8ball').setDescription('Bola mágica')
+    .addStringOption((o) => o.setName('pregunta').setDescription('Pregunta').setRequired(true)),
+  new SlashCommandBuilder().setName('userinfo').setDescription('Info usuario')
+    .addUserOption((o) => o.setName('usuario').setDescription('Usuario')),
+  new SlashCommandBuilder().setName('serverinfo').setDescription('Info servidor')
 ].map((c) => c.toJSON());
+
+const PUBLIC_COMMANDS = new Set([
+  'slots', 'transfer', 'loan', 'repay', 'balance',
+  'message', 'afk', 'ping', 'coinflip', '8ball', 'userinfo', 'serverinfo'
+]);
 
 const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,
-    GatewayIntentBits.GuildMessages,
-    GatewayIntentBits.MessageContent,
     GatewayIntentBits.GuildMembers,
-  ],
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent
+  ]
 });
 
-async function updateMemberTimer(guild) {
-  if (!guild) return;
-  const timer = memberTimers.get(guild.id);
-  if (!timer || timer.sent) return;
+async function updateMemberTimers(guild) {
+  let changed = false;
+  for (const timer of Object.values(db.memberTimers)) {
+    if (timer.guildId !== guild.id || timer.triggered) continue;
+    const channel = guild.channels.cache.get(timer.channelId);
+    if (!channel) continue;
 
-  const current = guild.memberCount ?? 0;
-  const remaining = Math.max(0, timer.target - current);
+    const remaining = Math.max(0, timer.targetCount - guild.memberCount);
+    const counterText = `members until announcement: ${remaining}`;
 
-  const channel =
-    guild.channels.cache.get(timer.channelId) ||
-    (await guild.channels.fetch(timer.channelId).catch(() => null));
-  if (!channel || !channel.isTextBased()) return;
+    try {
+      const msg = timer.statusMessageId
+        ? await channel.messages.fetch(timer.statusMessageId).catch(() => null)
+        : null;
+      if (msg) await msg.edit(counterText);
+      else {
+        const sent = await channel.send(counterText);
+        timer.statusMessageId = sent.id;
+        changed = true;
+      }
 
-  if (current >= timer.target) {
-    // Recién aquí se envía el mensaje final (y no antes)
-    await channel.send({ content: timer.message });
-    timer.sent = true;
-    memberTimers.set(guild.id, timer);
-    return;
+      if (guild.memberCount >= timer.targetCount) {
+        timer.triggered = true;
+        changed = true;
+        await channel.send(timer.message);
+      }
+    } catch (_) {}
   }
-
-  // Mientras no llegamos, solo se edita el mensaje público con la cuenta regresiva
-  const statusText = `members until announcement: ${remaining}`;
-  if (timer.statusMessageId) {
-    const msg = await channel.messages.fetch(timer.statusMessageId).catch(() => null);
-    if (msg) {
-      await msg.edit({ content: statusText }).catch(() => {});
-      return;
-    }
-  }
-  const sentMsg = await channel.send({ content: statusText }).catch(() => null);
-  if (sentMsg) {
-    timer.statusMessageId = sentMsg.id;
-    memberTimers.set(guild.id, timer);
-  }
+  if (changed) saveDB();
 }
 
-client.once("ready", async () => {
-  console.log(`Logged in as ${client.user.tag}`);
-  if (!TOKEN || !CLIENT_ID) return;
+setInterval(() => {
+  const now = Date.now();
+  let changed = false;
+  for (const u of Object.values(db.users)) {
+    if (u.loan && !u.bankrupt && now >= u.loan.dueAt) {
+      u.bankrupt = true;
+      changed = true;
+    }
+  }
+  if (changed) saveDB();
+}, 30_000);
 
-  const rest = new REST({ version: "10" }).setToken(TOKEN);
-  const route = GUILD_ID
-    ? Routes.applicationGuildCommands(CLIENT_ID, GUILD_ID)
-    : Routes.applicationCommands(CLIENT_ID);
-  await rest.put(route, { body: commands });
-  console.log("Slash commands synced.");
+client.once('clientReady', async () => {
+  const rest = new REST({ version: '10' }).setToken(TOKEN);
+  await rest.put(Routes.applicationCommands(CLIENT_ID), { body: commands });
+  console.log(`Gibbon listo: ${client.user.tag}`);
 });
 
-client.on("guildMemberAdd", async (member) => {
-  await updateMemberTimer(member.guild).catch(() => {});
-});
+client.on('guildMemberAdd', (member) => updateMemberTimers(member.guild));
+client.on('guildMemberRemove', (member) => updateMemberTimers(member.guild));
 
-client.on("guildMemberRemove", async (member) => {
-  await updateMemberTimer(member.guild).catch(() => {});
-});
-
-client.on("interactionCreate", async (interaction) => {
-  if (!interaction.isChatInputCommand()) return;
-
-  // Bloqueo de permisos: no-admins solo pueden usar PUBLIC_COMMANDS
-  if (!PUBLIC_COMMANDS.has(interaction.commandName) && !isAdmin(interaction)) {
-    await interaction.reply({
-      content: "❌ You need the **Administrator** permission to use this command.",
-      ephemeral: true,
-    });
-    return;
-  }
-
-  const { commandName } = interaction;
-
-  if (commandName === "ping") {
-    await interaction.reply(`Pong! ${Math.round(client.ws.ping)}ms`);
-    return;
-  }
-
-  if (commandName === "coinflip") {
-    const result = Math.random() < 0.5 ? "heads" : "tails";
-    const bet = interaction.options.getInteger("bet");
-    const side = interaction.options.getString("side");
-    if (!bet || !side) {
-      await interaction.reply(`🪙 The coin landed on **${result}**.`);
-      return;
-    }
-    const key = `${interaction.guildId}:${interaction.user.id}`;
-    const bal = getBalance(interaction.guildId, interaction.user.id);
-    if (bet > bal) {
-      await interaction.reply({ content: `❌ Not enough coins (Balance: ${bal}).`, ephemeral: true });
-      return;
-    }
-    const won = side === result;
-    const nextBal = won ? bal + bet : bal - bet;
-    balances.set(key, nextBal);
-    await interaction.reply(
-      `🪙 It landed on **${result}**! You ${won ? "won" : "lost"} **${bet}** coins. New balance: **${nextBal}**.`
-    );
-    return;
-  }
-
-  if (commandName === "8ball") {
-    const answers = ["Yes.", "No.", "Maybe.", "Ask again later.", "Definitely."];
-    const question = interaction.options.getString("question", true);
-    const answer = answers[Math.floor(Math.random() * answers.length)];
-    await interaction.reply(`🎱 **${question}**\n${answer}`);
-    return;
-  }
-
-  if (commandName === "userinfo") {
-    const user = interaction.options.getUser("user") || interaction.user;
-    const bal = getBalance(interaction.guildId, user.id);
-    const embed = new EmbedBuilder()
-      .setColor(EMBED_COLOR)
-      .setTitle("Member Info")
-      .addFields(
-        { name: "User", value: `${user.tag}`, inline: true },
-        { name: "Balance", value: `🪙 ${bal}`, inline: true }
-      );
-    await interaction.reply({ embeds: [embed] });
-    return;
-  }
-
-  if (commandName === "message") {
-    const text = interaction.options.getString("text", true);
-    await interaction.reply({ content: "✅ Sent!", ephemeral: true });
-    await interaction.channel.send({
-      content: text,
-      allowedMentions: { parse: isAdmin(interaction) ? ["users", "roles", "everyone"] : ["users"] },
-    });
-    return;
-  }
-
-  if (commandName === "afk") {
-    const reason = interaction.options.getString("reason") || "No reason provided";
-    const key = `${interaction.guildId}:${interaction.user.id}`;
-    const member = interaction.member;
-    const originalNick = member?.nickname ?? interaction.user.username;
-
-    afkUsers.set(key, {
-      reason,
-      originalNick,
-      pending: [],
-    });
-
-    if (member?.manageable && !originalNick.startsWith("[AFK] ")) {
-      await member.setNickname(`[AFK] ${originalNick}`.slice(0, 32)).catch(() => {});
-    }
-
-    await interaction.reply({
-      content: `<@${interaction.user.id}> is now AFK: ${reason}`,
-    });
-    return;
-  }
-
-  if (commandName === "warn") {
-    const target = interaction.options.getUser("member", true);
-    const reason = interaction.options.getString("reason", true).trim();
-    if (target.bot || target.id === interaction.user.id) {
-      await interaction.reply({ content: "❌ Invalid member.", ephemeral: true });
-      return;
-    }
-    const total = addWarning(interaction.guildId, target.id, reason, interaction.user.id);
-    const embed = new EmbedBuilder()
-      .setColor(0xf59e0b)
-      .setTitle("⚠️ Warning Issued")
-      .addFields(
-        { name: "User", value: `<@${target.id}>`, inline: true },
-        { name: "Moderator", value: `<@${interaction.user.id}>`, inline: true },
-        { name: "Total Warnings", value: `${total}`, inline: true },
-        { name: "Reason", value: reason }
-      )
-      .setTimestamp();
-    await interaction.reply({ embeds: [embed] });
-    return;
-  }
-
-  if (commandName === "autoreply") {
-    const key = interaction.options.getString("key", true);
-    const title = interaction.options.getString("title", true).trim();
-    const body = interaction.options.getString("body", true).trim();
-    if (!autoReplies[key]) {
-      await interaction.reply({ content: "❌ Unknown auto-reply key.", ephemeral: true });
-      return;
-    }
-    autoReplies[key].title = title;
-    autoReplies[key].body = body;
-    await interaction.reply({ content: `✅ Updated auto-reply \`${key}\`.`, ephemeral: true });
-    return;
-  }
-
-  if (commandName === "member") {
-    const sub = interaction.options.getSubcommand();
-    const guild = interaction.guild;
-    if (!guild) return;
-
-    if (sub === "clear") {
-      memberTimers.delete(guild.id);
-      await interaction.reply({ content: "🗑️ Member timer cleared.", ephemeral: true });
-      return;
-    }
-
-    if (sub === "timer") {
-      const target = interaction.options.getInteger("members", true);
-      const channel = interaction.options.getChannel("channel", true);
-      const message = interaction.options.getString("message", true).trim();
-
-      if (!channel.isTextBased()) {
-        await interaction.reply({ content: "❌ Select a text channel.", ephemeral: true });
-        return;
-      }
-
-      const current = guild.memberCount ?? 0;
-      if (current >= target) {
-        await interaction.reply({
-          content: `❌ Choose a member count higher than the current **${current}**.`,
-          ephemeral: true,
-        });
-        return;
-      }
-
-      const remaining = target - current;
-      const statusMsg = await channel.send({
-        content: `members until announcement: ${remaining}`,
-      });
-
-      memberTimers.set(guild.id, {
-        target,
-        channelId: channel.id,
-        message,
-        statusMessageId: statusMsg.id,
-        sent: false,
-      });
-
-      await interaction.reply({
-        content: `✅ Timer set in <#${channel.id}> for **${target}** members. Your announcement message was **NOT** sent yet.`,
-        ephemeral: true,
-      });
-    }
-  }
-});
-
-client.on("messageCreate", async (message) => {
+client.on('messageCreate', async (message) => {
   if (message.author.bot || !message.guild) return;
 
-  // 1) Si el autor estaba AFK, darle la bienvenida y mostrar botones 🚀
-  const selfKey = `${message.guild.id}:${message.author.id}`;
-  if (afkUsers.has(selfKey)) {
-    const afk = afkUsers.get(selfKey);
-    afkUsers.delete(selfKey);
-
-    if (message.member?.manageable && afk.originalNick) {
-      await message.member.setNickname(afk.originalNick.replace(/^\[AFK\]\s*/, "")).catch(() => {});
-    }
-
-    if (!afk.pending.length) {
-      await message.reply(`welcome back <@${message.author.id}>`);
-    } else {
-      await message.reply(`welcome back <@${message.author.id}>`);
-      for (const item of afk.pending) {
-        const row = new ActionRowBuilder().addComponents(
-          new ButtonBuilder()
-            .setStyle(ButtonStyle.Link)
-            .setLabel("go to the message?")
-            .setEmoji("🚀")
-            .setURL(item.url)
-        );
-        await message.channel.send({
-          content: `<@${message.author.id}>, <@${item.authorId}> texted you while you were afk.`,
-          components: [row],
-        });
+  const bad = detectDirectedProfanity(message);
+  if (bad) {
+    await message.delete().catch(() => {});
+    const p = getUser(message.author.id);
+    p.warns += 1;
+    saveDB();
+    if (db.warnsChannelId) {
+      const ch = message.guild.channels.cache.get(db.warnsChannelId);
+      if (ch) {
+        const embed = new EmbedBuilder()
+          .setTitle('🚨 Gibbon Filtro')
+          .setColor(0xed4245)
+          .addFields(
+            { name: 'Usuario', value: `${message.author}`, inline: true },
+            { name: 'Warns', value: `${p.warns}`, inline: true },
+            { name: 'Palabras', value: bad.join(', ') },
+            { name: 'Mensaje', value: message.content.slice(0, 1000) || '[vacío]' }
+          );
+        await ch.send({ embeds: [embed] }).catch(() => {});
       }
     }
+    return;
   }
 
-  // 2) Si menciona o responde a alguien AFK
-  const targets = new Set(message.mentions.users.keys());
-  if (message.reference?.messageId) {
-    try {
-      const ref = await message.fetchReference();
-      targets.add(ref.author.id);
-    } catch {
-      // ignorar si no se puede leer
+  const selfKey = `${message.guild.id}_${message.author.id}`;
+  if (db.afk[selfKey]) {
+    const afkData = db.afk[selfKey];
+    delete db.afk[selfKey];
+    saveDB();
+
+    const member = await message.guild.members.fetch(message.author.id).catch(() => null);
+    if (member && member.manageable) {
+      await member.setNickname(afkData.originalNick || null).catch(() => {});
+    }
+
+    const inbox = afkData.inbox || [];
+    if (inbox.length === 0) {
+      await message.reply(`welcome back <@${message.author.id}>`).catch(() => {});
+    } else {
+      const rows = inbox.slice(0, 5).map((item) =>
+        new ActionRowBuilder().addComponents(
+          new ButtonBuilder()
+            .setLabel('go to the message?')
+            .setEmoji('🚀')
+            .setStyle(ButtonStyle.Primary)
+            .setURL(item.url)
+        )
+      );
+      await message.reply({
+        content: `welcome back <@${message.author.id}>, ${inbox[0].authorTag} texted you while you were afk.`,
+        components: rows
+      }).catch(() => {});
     }
   }
 
-  for (const userId of targets) {
-    if (userId === message.author.id) continue;
-    const afk = afkUsers.get(`${message.guild.id}:${userId}`);
-    if (!afk) continue;
-
-    afk.pending.push({
-      authorId: message.author.id,
-      url: message.url,
-    });
-
-    await message.reply(
-      `<@${userId}> is afk right now because: ${afk.reason} he will get a message when he comes back`
-    );
+  const targets = new Set(message.mentions.users.keys());
+  if (message.reference?.messageId) {
+    const refMsg = await message.channel.messages.fetch(message.reference.messageId).catch(() => null);
+    if (refMsg && !refMsg.author.bot) targets.add(refMsg.author.id);
   }
 
-  // 3) Solo los 4 auto-replies definidos
-  const match = Object.values(autoReplies).find((r) => r.regex.test(message.content));
-  if (match) {
-    const embed = new EmbedBuilder()
-      .setColor(EMBED_COLOR)
-      .setTitle(match.title)
-      .setDescription(match.body);
-    await message.reply({ embeds: [embed], allowedMentions: { repliedUser: false } });
+  for (const targetId of targets) {
+    if (targetId === message.author.id) continue;
+    const key = `${message.guild.id}_${targetId}`;
+    const afkData = db.afk[key];
+    if (!afkData) continue;
+
+    afkData.inbox = afkData.inbox || [];
+    afkData.inbox.push({ authorTag: message.author.username, url: message.url });
+    saveDB();
+
+    await message.reply(
+      `<@${targetId}> is afk right now because: ${afkData.reason} he will get a message when he comes back`
+    ).catch(() => {});
+  }
+
+  const reply = matchAutoReply(message.content);
+  if (reply) {
+    await message.reply({ content: reply, allowedMentions: { repliedUser: false } }).catch(() => {});
+  }
+});
+
+client.on('interactionCreate', async (interaction) => {
+  if (!interaction.isChatInputCommand()) return;
+  const { commandName } = interaction;
+
+  if (!PUBLIC_COMMANDS.has(commandName) && !isAdmin(interaction)) {
+    return interaction.reply({
+      content: '❌ Solo usuarios con permiso de **Administrador** pueden usar este comando.',
+      ephemeral: true
+    });
+  }
+
+  const u = getUser(interaction.user.id);
+  if (u.loan && !u.bankrupt && Date.now() >= u.loan.dueAt) {
+    u.bankrupt = true;
+    saveDB();
+  }
+
+  if (commandName === 'apply') return interaction.reply('📋 Revisa si las postulaciones están abiertas y usa `/apply`.');
+  if (commandName === 'auto-reply-edit') {
+    db.autoReplies[interaction.options.getString('clave', true)] = interaction.options.getString('texto', true);
+    saveDB();
+    return interaction.reply('✅ Auto-reply actualizado.');
+  }
+  if (commandName === 'warns-channel') {
+    db.warnsChannelId = interaction.options.getChannel('canal', true).id;
+    saveDB();
+    return interaction.reply('✅ Canal de warns guardado.');
+  }
+  if (commandName === 'member-timer-announcement') {
+    const targetCount = interaction.options.getInteger('miembros', true);
+    const secretMessage = interaction.options.getString('mensaje', true);
+    const channel = interaction.options.getChannel('canal') || interaction.channel;
+    const remaining = Math.max(0, targetCount - interaction.guild.memberCount);
+    const sent = await channel.send(`members until announcement: ${remaining}`);
+
+    db.memberTimers[channel.id] = {
+      channelId: channel.id,
+      guildId: interaction.guild.id,
+      targetCount,
+      message: secretMessage,
+      statusMessageId: sent.id,
+      triggered: false
+    };
+    saveDB();
+
+    await interaction.reply({
+      content: `✅ Timer creado en ${channel} para **${targetCount}** miembros.`,
+      ephemeral: true
+    });
+    if (interaction.guild.memberCount >= targetCount) await updateMemberTimers(interaction.guild);
+    return;
+  }
+  if (commandName === 'afk') {
+    const reason = interaction.options.getString('razon', true);
+    const member = await interaction.guild.members.fetch(interaction.user.id).catch(() => null);
+    const originalNick = member?.nickname || null;
+    db.afk[`${interaction.guild.id}_${interaction.user.id}`] = { reason, originalNick, inbox: [] };
+    saveDB();
+    if (member && member.manageable) {
+      const baseName = originalNick || member.user.globalName || member.user.username;
+      await member.setNickname(`[AFK] ${baseName}`.slice(0, 32)).catch(() => {});
+    }
+    return interaction.reply(`💤 Ahora estás AFK: **${reason}**`);
+  }
+  if (commandName === 'balance') {
+    const t = interaction.options.getUser('usuario') || interaction.user;
+    const p = getUser(t.id);
+    return interaction.reply(`💰 **${t.username}**: ${p.balance} | Banca rota: **${p.bankrupt ? 'Sí' : 'No'}** | Préstamo: **${p.loan ? p.loan.amount : 0}**`);
+  }
+  if (commandName === 'slots') {
+    if (u.bankrupt) return interaction.reply('💀 Estás en banca rota. Necesitas `/transfer`.');
+    const bet = interaction.options.getInteger('apuesta', true);
+    if (u.balance < bet) return interaction.reply('❌ Sin saldo suficiente.');
+    const sym = ['🍒', '🍋', '🔔', '💎', '7️⃣'];
+    const r = [0, 1, 2].map(() => sym[Math.floor(Math.random() * sym.length)]);
+    const pay = r[0] === r[1] && r[1] === r[2] ? bet * 4 : (r[0] === r[1] || r[1] === r[2] || r[0] === r[2] ? Math.floor(bet * 1.5) : 0);
+    u.balance = u.balance - bet + pay;
+    saveDB();
+    return interaction.reply(`🎰 [ ${r.join(' | ')} ] Saldo: **${u.balance}**`);
+  }
+  if (commandName === 'transfer') {
+    if (u.bankrupt) return interaction.reply('💀 Estás en banca rota.');
+    const t = interaction.options.getUser('usuario', true);
+    const amt = interaction.options.getInteger('cantidad', true);
+    if (t.id === interaction.user.id || u.balance < amt) return interaction.reply('❌ Transferencia inválida.');
+    const p = getUser(t.id);
+    u.balance -= amt;
+    p.balance += amt;
+    p.bankrupt = false;
+    saveDB();
+    return interaction.reply(`💸 Enviaste **${amt}** a ${t}.`);
+  }
+  if (commandName === 'loan') {
+    if (u.bankrupt) return interaction.reply('💀 Estás en banca rota.');
+    if (u.loan) return interaction.reply('❌ Ya tienes préstamo activo.');
+    const amt = interaction.options.getInteger('cantidad', true);
+    u.balance += amt;
+    u.loan = { amount: amt, dueAt: Date.now() + 3600_000 };
+    saveDB();
+    return interaction.reply(`🏦 Préstamo de **${amt}** por 1 hora. Paga con \`/repay\`.`);
+  }
+  if (commandName === 'repay') {
+    if (!u.loan) return interaction.reply('Sin préstamos.');
+    if (u.balance < u.loan.amount) return interaction.reply('❌ No te alcanza.');
+    u.balance -= u.loan.amount;
+    u.loan = null;
+    u.bankrupt = false;
+    saveDB();
+    return interaction.reply('✅ Préstamo pagado.');
+  }
+  if (commandName === 'kick') {
+    const m = interaction.options.getMember('usuario');
+    if (!m) return interaction.reply({ content: 'No encontrado.', ephemeral: true });
+    await m.kick(interaction.options.getString('razon') || 'Sin razón');
+    return interaction.reply(`👢 Expulsado ${m.user.tag}`);
+  }
+  if (commandName === 'ban') {
+    const user = interaction.options.getUser('usuario', true);
+    await interaction.guild.members.ban(user.id, { reason: interaction.options.getString('razon') || 'Sin razón' });
+    return interaction.reply(`🔨 Baneado ${user.tag}`);
+  }
+  if (commandName === 'timeout') {
+    const m = interaction.options.getMember('usuario');
+    if (!m) return interaction.reply({ content: 'No encontrado.', ephemeral: true });
+    await m.timeout(interaction.options.getInteger('minutos', true) * 60_000, interaction.options.getString('razon') || 'Sin razón');
+    return interaction.reply(`⏱️ Aislado ${m.user.tag}`);
+  }
+  if (commandName === 'clear') {
+    const d = await interaction.channel.bulkDelete(interaction.options.getInteger('cantidad', true), true);
+    return interaction.reply({ content: `🧹 Borrados ${d.size}.`, ephemeral: true });
+  }
+  if (commandName === 'message') {
+    await interaction.channel.send(interaction.options.getString('texto', true));
+    return interaction.reply({ content: '✅', ephemeral: true });
+  }
+  if (commandName === 'ping') return interaction.reply(`🏓 ${Math.round(client.ws.ping)}ms`);
+  if (commandName === 'coinflip') return interaction.reply(Math.random() < 0.5 ? '🪙 Cara' : '🪙 Cruz');
+  if (commandName === '8ball') {
+    const a = ['Sí.', 'No.', 'Quizás.', 'Pregunta luego.', 'Definitivamente.'];
+    return interaction.reply(`🎱 ${a[Math.floor(Math.random() * a.length)]}`);
+  }
+  if (commandName === 'userinfo') {
+    const t = interaction.options.getUser('usuario') || interaction.user;
+    return interaction.reply(`👤 ${t.tag} (\`${t.id}\`)`);
+  }
+  if (commandName === 'serverinfo') {
+    return interaction.reply(`🏠 ${interaction.guild.name} (${interaction.guild.memberCount} miembros)`);
   }
 });
 
