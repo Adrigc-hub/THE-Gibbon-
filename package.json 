@@ -1,6 +1,7 @@
 {
-  "name": "gibbon-discord-bot",
+  "name": "gibbon-bot",
   "version": "1.0.0",
+  "description": "Discord bot Gibbon with AFK system, member timer announcement, 75+ editable auto-replies, gambling, and permissions",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
@@ -8,4 +9,4 @@
   "dependencies": {
     "discord.js": "^14.16.3"
   }
-} 
+}
