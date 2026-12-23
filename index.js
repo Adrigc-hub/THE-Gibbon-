@@ -5,7 +5,6 @@ const {
     REST,
     Routes,
     PermissionsBitField,
-    EmbedBuilder,
     ActionRowBuilder,
     ButtonBuilder,
     ButtonStyle,
@@ -17,7 +16,7 @@ const {
 } = require('discord.js');
 const fs = require('fs');
 
-const TOKEN = process.env.TOKEN || process.env.DISCORD_TOKEN;
+const TOKEN = process.env.TOKEN;
 const CLIENT_ID = process.env.CLIENT_ID;
 const GUILD_ID = process.env.GUILD_ID || '';
 
@@ -30,95 +29,16 @@ const DEFAULT_AUTO_REPLIES = {
     'where do i apply for mod': 'Mod applications are handled through Appy! Keep an eye on the announcements channel for when they open.',
     'where do u apply for staff': 'Staff applications are done using Appy. Watch the announcements channel for the latest updates!',
     'when do apps come': 'Applications open periodically via Appy whenever the server needs more staff. Stay tuned!',
-    'when are apps opening': 'Staff apps open when announced! We use Appy to process all applications.',
     'how to get mod': 'Be active, helpful, follow the rules, and apply through Appy when mod applications are open.',
-    'how to get beta': 'Beta tester spots are announced in the server. Keep an eye on announcements and apply via Appy if open!',
-    'how to apply': 'You can apply for staff or roles whenever applications are open using Appy.',
-    'are apps open': 'Check the announcements channel to see if Appy applications are currently open!',
-    'can i be mod': 'Being helpful and active is the best start! When apps open, apply through Appy.',
-    'can i be staff': 'We do not hand out staff roles manually—apply through Appy when applications open.',
-    'hello': 'Hey there! Welcome to the server 👋',
-    'hi': 'Hi! How is it going?',
-    'hey': 'Hey! Hope you are having a great day!',
-    'good morning': 'Good morning! ☀️',
-    'good night': 'Good night! Sleep well 🌙',
-    'gn': 'Good night! 🌙',
-    'gm': 'Good morning! ☀️',
-    'bye': 'See you later! 👋',
-    'cya': 'Catch you later!',
-    'brb': 'Alright, see you soon!',
-    'ty': 'You are welcome!',
-    'thanks': 'No problem at all!',
-    'thank you': 'Anytime! 😊',
-    'np': 'All good!',
-    'lol': 'Haha 😂',
-    'lmao': 'Too funny 😂',
-    'bruh': 'Bruh moment.',
-    'oof': 'Big oof.',
-    'gg': 'GG! Well played!',
-    'wp': 'Well played!',
-    'gl': 'Good luck!',
-    'hf': 'Have fun!',
-    'glhf': 'Good luck and have fun!',
-    'f': 'F in the chat.',
-    'pog': 'POG!',
-    'w': 'Big W!',
-    'l': 'Tough L.',
-    'based': 'Very based.',
-    'no way': 'Way!',
-    'fr': 'For real!',
-    'real': 'So real.',
-    'cap': 'No cap?',
-    'gibbon': 'Ooh ooh ah ah! 🐒',
-    'monkey': 'Gibbon approves 🐒',
-    'banana': 'Did someone say banana? 🍌',
-    'help': 'Need help? Check the server rules or ask a staff member!',
-    'rules': 'Make sure to read the rules channel so everyone has a good time.',
-    'who made you': 'I am Gibbon, your friendly Discord bot!',
-    'how are you': 'Doing great! Ready to help out.',
-    'whats up': 'Not much, just hanging out in the trees!',
-    'what is up': 'Not much, just chilling!',
-    'bored': 'Try some gambling commands like /coinflip, /slots, or /blackjack!',
-    'rich': 'Flexing those coins, huh?',
-    'broke': 'Time to win it back with /coinflip or /dice!',
-    'coinflip': 'Feeling lucky? Try /coinflip!',
-    'slots': 'Spin to win with /slots!',
-    'jackpot': 'May the jackpot odds be with you!',
-    'afk': 'Going away? Use /afk with a reason so people know!',
-    'ping': 'Pong! 🏓',
-    'lag': 'Hopefully Discord clears up soon!',
-    'nice': 'Nice! 👍',
-    'cool': 'Super cool!',
-    'awesome': 'Glad you think so!',
-    'welcome': 'Welcome to the server! Enjoy your stay!',
-    'wb': 'Welcome back!',
-    'sorry': 'No worries!',
-    'my bad': 'All good, happens to everyone.',
-    'idk': 'Same here tbh.',
-    'nvm': 'Never mind then!',
-    'wait': 'Holding on!',
-    'soon': 'Soon™!',
-    'lets go': 'Let’s goooo! 🚀',
-    'go': 'Go go go!',
-    'ready': 'Born ready!',
-    'win': 'A win is a win!',
-    'lose': 'Better luck next time!',
-    'update': 'Stay tuned to announcements for upcoming updates!',
-    'event': 'Keep an eye on announcements for the next event!',
-    'giveaway': 'Watch the giveaway/announcements channel so you do not miss out!',
-    'ticket': 'If you need private staff help, open a ticket in the ticket channel.',
-    'report': 'Please report rule-breakers using a ticket or notifying staff.',
-    'invite': 'Ask a moderator if you need the server invite link.',
-    'server': 'This server is awesome with you here!',
-    'nitro': 'Nitro perks are always sweet!'
+    'how to get beta': 'Beta tester spots are announced in the server. Keep an eye on announcements and apply via Appy if open!'
 };
 
 const DB_FILE = './gibbon_db.json';
 let db = {
     balances: {},
-    afk: {},           // { userId: { reason, originalNick, pings: [{ authorId, authorTag, url, content }] } }
+    afk: {},
     autoReplies: { ...DEFAULT_AUTO_REPLIES },
-    memberTimers: {}   // { guildId: { channelId, messageId, targetCount, announcementMessage, done } }
+    memberTimers: {}
 };
 
 if (fs.existsSync(DB_FILE)) {
@@ -288,7 +208,6 @@ client.once('clientReady', async () => {
     }
 });
 
-// === MEMBER TIMER ANNOUNCEMENT UPDATER ===
 async function updateMemberTimer(guild) {
     const timer = db.memberTimers[guild.id];
     if (!timer || timer.done) return;
@@ -325,17 +244,14 @@ client.on('guildMemberRemove', (member) => {
     updateMemberTimer(member.guild).catch(() => {});
 });
 
-// === MESSAGES: AFK & AUTO-REPLIES ===
 client.on('messageCreate', async (message) => {
     if (message.author.bot || !message.guild) return;
 
-    // 1. If the author is returning from AFK
     if (db.afk[message.author.id]) {
         const afkData = db.afk[message.author.id];
         delete db.afk[message.author.id];
         saveDB();
 
-        // Restore nickname (remove [AFK] prefix)
         if (message.member && message.member.manageable) {
             await message.member.setNickname(afkData.originalNick || null).catch(() => {});
         }
@@ -344,7 +260,6 @@ client.on('messageCreate', async (message) => {
         if (pings.length === 0) {
             await message.reply(`welcome back ${message.author}`).catch(() => {});
         } else {
-            // Send one message + blue rocket button per person who pinged them
             for (const ping of pings) {
                 const row = new ActionRowBuilder().addComponents(
                     new ButtonBuilder()
@@ -361,7 +276,6 @@ client.on('messageCreate', async (message) => {
         }
     }
 
-    // 2. If someone mentions/pings an AFK user
     if (message.mentions.users.size > 0) {
         for (const mentioned of message.mentions.users.values()) {
             if (mentioned.id === message.author.id) continue;
@@ -382,7 +296,6 @@ client.on('messageCreate', async (message) => {
         }
     }
 
-    // 3. Auto-replies
     const lower = message.content.toLowerCase().trim();
     if (!lower) return;
 
@@ -395,12 +308,10 @@ client.on('messageCreate', async (message) => {
     }
 });
 
-// === INTERACTIONS ===
 client.on('interactionCreate', async (interaction) => {
     const eph = { flags: MessageFlags.Ephemeral };
 
     try {
-        // Select menu for /autoreply-edit
         if (interaction.isStringSelectMenu() && interaction.customId === 'ar_edit_select') {
             if (!isAdmin(interaction.member)) {
                 return interaction.reply({ content: 'Administrator permission required.', ...eph });
@@ -423,7 +334,6 @@ client.on('interactionCreate', async (interaction) => {
             return interaction.showModal(modal);
         }
 
-        // Modal submit for /autoreply-edit
         if (interaction.isModalSubmit() && interaction.customId.startsWith('ar_edit_modal:')) {
             if (!isAdmin(interaction.member)) {
                 return interaction.reply({ content: 'Administrator permission required.', ...eph });
@@ -438,7 +348,6 @@ client.on('interactionCreate', async (interaction) => {
         if (!interaction.isChatInputCommand()) return;
         const { commandName, options, user, member, guild, channel } = interaction;
 
-        // Permission check: Admins can use everything; non-admins only PUBLIC_COMMANDS
         if (!PUBLIC_COMMANDS.has(commandName) && !isAdmin(member)) {
             return interaction.reply({
                 content: 'You need the **Administrator** permission to use this command.',
@@ -489,7 +398,6 @@ client.on('interactionCreate', async (interaction) => {
                 return targetChannel.send(announcementMessage);
             }
 
-            // ONLY sends the public counter, NEVER the announcement message yet
             const timerMsg = await targetChannel.send(`members until announcement: ${remaining}`);
 
             db.memberTimers[guild.id] = {
